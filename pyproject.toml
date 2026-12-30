@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "treeflow"
-version = "0.1.0"
+dynamic = ["version"]
 description = "TreeFlow — browse and resume any node in your local Claude Code or Codex CLI conversation tree, including abandoned sibling branches that stock `--resume` can't reach."
 readme = "README.md"
 license = { text = "MIT" }
@@ -23,11 +23,13 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: User Interfaces",
     "Topic :: Terminals",
 ]
-# No third-party deps — pure stdlib (tomllib is stdlib in 3.11+).
-dependencies = []
+# Pure stdlib on 3.14+. Older Pythons lack zstd, which Codex compresses cold
+# sessions with; this is the official backport of the 3.14 module.
+dependencies = ['backports.zstd>=1.0; python_version < "3.14"']
 
 
 [project.scripts]
@@ -42,6 +44,9 @@ Issues = "https://github.com/nitpicker55555/Agent-Treeflow/issues"
 
 [tool.setuptools]
 packages = ["treeflow"]
+
+[tool.setuptools.dynamic]
+version = { attr = "treeflow.__version__" }
 
 # Bundle the default config TOML next to the installed module so _load_config
 # can find it at runtime via Path(__file__).parent / "treeflow.toml".

@@ -12,6 +12,7 @@ Quick usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -25,10 +26,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+__version__ = "0.2.0"
+
 try:
     import tomllib  # 3.11+ stdlib
 except ImportError:  # pragma: no cover  -- 3.10 fallback
     tomllib = None  # type: ignore[assignment]
+
+try:
+    from compression import zstd  # 3.14+ stdlib
+except ImportError:
+    try:
+        from backports import zstd  # type: ignore[no-redef]
+    except ImportError:
+        zstd = None  # type: ignore[assignment]
+
+# What reading a rollout can fail with. A damaged .zst is not an OSError.
+_READ_ERRORS: Tuple[type, ...] = (OSError, EOFError) + ((zstd.ZstdError,) if zstd else ())
 
 
 # ---------- config ----------
@@ -131,8 +145,17 @@ def _truncate_w(s: str, max_w: int, ellipsis: str = "…") -> str:
     return "".join(out)
 
 
+def _under_env(var: str, sub: str) -> str:
+    """`$var/sub` when the CLI's own "my home is elsewhere" variable is set. The
+    command we print runs in this same environment, so a session found anywhere
+    else is one that command could not open."""
+    home = os.environ.get(var)
+    return os.path.join(home, sub) if home else ""
+
+
 CLAUDE_PROJECTS_DIR = Path(
     os.environ.get("CLAUDE_PROJECTS_DIR")
+    or _under_env("CLAUDE_CONFIG_DIR", "projects")
     or os.path.expanduser(_cfg("paths", "claude_projects_dir",
                                default="~/.claude/projects"))
 ).expanduser()
@@ -142,6 +165,7 @@ CLAUDE_PROJECTS_DIR = Path(
 # in the prompt history, with a session id and a timestamp, which is enough to put them back.
 CLAUDE_HISTORY_FILE = Path(
     os.environ.get("CLAUDE_HISTORY_FILE")
+    or _under_env("CLAUDE_CONFIG_DIR", "history.jsonl")
     or os.path.expanduser(_cfg("paths", "claude_history_file",
                                default="~/.claude/history.jsonl"))
 ).expanduser()
@@ -205,12 +229,40 @@ def _copy_to_clipboard(text: str) -> bool:
 
 # ---------- path / slug ----------
 
+# Claude cuts a longer folder name here and appends a hash of the whole path.
+_CLAUDE_SLUG_MAX = 200
+
+
 def slug_for(path: str) -> str:
-    return re.sub(r"[/_]", "-", str(path).rstrip("/"))
+    """The folder name Claude Code files a working directory under: every
+    character that is not an ASCII letter or digit becomes one `-`. Mapping only
+    `/` and `_` missed every project with a dot, a space or a non-English name
+    in its path."""
+    p = str(path).rstrip("/") or "/"
+    # Claude counts UTF-16 units, so an emoji is two dashes, not one.
+    data = p.encode("utf-16-le", "surrogatepass")
+    units = [data[i] | data[i + 1] << 8 for i in range(0, len(data), 2)]
+    slug = "".join(chr(u) if u < 128 and chr(u).isalnum() else "-" for u in units)
+    if len(slug) <= _CLAUDE_SLUG_MAX:
+        return slug
+    h = 0
+    for u in units:                    # Java's String.hashCode, printed in base 36
+        h = (h * 31 + u) & 0xFFFFFFFF
+    h = abs(h - (1 << 32) if h >= 1 << 31 else h)
+    digits = ""
+    while h:
+        h, d = divmod(h, 36)
+        digits = "0123456789abcdefghijklmnopqrstuvwxyz"[d] + digits
+    return f"{slug[:_CLAUDE_SLUG_MAX]}-{digits or '0'}"
 
 
 def project_dir_for(path: str) -> Path:
-    return CLAUDE_PROJECTS_DIR / slug_for(path)
+    d = CLAUDE_PROJECTS_DIR / slug_for(path)
+    if d.is_dir():
+        return d
+    # Claude files by the real path; `-p /tmp/x` on a Mac names /private/tmp/x.
+    real = CLAUDE_PROJECTS_DIR / slug_for(os.path.realpath(path))
+    return real if real.is_dir() else d
 
 
 # ---------- jsonl parsing ----------
@@ -229,7 +281,10 @@ def _user_text(content) -> str:
     return ""
 
 
-def _is_user_prompt(msg: dict) -> bool:
+def _starts_turn(msg: dict) -> bool:
+    """A user record that opens a turn — typed or not. Where a synthesized
+    session stops reading forward, so it ends on the target's own reply rather
+    than running on through every scheduled check and notice after it."""
     if msg.get("type") != "user":
         return False
     content = (msg.get("message") or {}).get("content")
@@ -238,6 +293,29 @@ def _is_user_prompt(msg: dict) -> bool:
             if isinstance(b, dict) and b.get("type") == "tool_result":
                 return False
     return bool(_user_text(content))
+
+
+def _is_user_prompt(msg: dict) -> bool:
+    """A turn someone typed — a node of the tree.
+
+    Not the records Claude writes into the user role on its own: the caveat
+    before a local command, image placeholders, auto-continuations (isMeta), and
+    background-task / fork notices and scheduled `/loop` checks (promptSource
+    "system", or on older builds only the <task-notification> wrapper). As nodes
+    they made branches out of bookkeeping — a `/fork` grew two children that were
+    its own notices."""
+    if not _starts_turn(msg):
+        return False
+    if msg.get("isMeta") or msg.get("promptSource") == "system":
+        return False
+    content = (msg.get("message") or {}).get("content")
+    return not _user_text(content).startswith("<task-notification>")
+
+
+# Written as a `last-prompt` leaf right after a rewind (2.1.302), meaning "no
+# pinned leaf": Claude's loader finds no such message and falls back to the
+# last non-sidechain message in the file, which is where resume then lands.
+_CLAUDE_UNPINNED_LEAF = "00000000-0000-0000-0000-000000000000"
 
 
 def load_project(project_dir: Path) -> Tuple[Dict[str, Tuple[dict, str]], Dict[str, str]]:
@@ -251,6 +329,7 @@ def load_project(project_dir: Path) -> Tuple[Dict[str, Tuple[dict, str]], Dict[s
     session_leaf: Dict[str, str] = {}
     for jsonl_path in sorted(project_dir.glob("*.jsonl")):
         sid = jsonl_path.stem
+        last_message: Optional[str] = None
         try:
             with jsonl_path.open("r", encoding="utf-8", errors="replace") as f:
                 for raw in f:
@@ -266,10 +345,19 @@ def load_project(project_dir: Path) -> Tuple[Dict[str, Tuple[dict, str]], Dict[s
                         session_leaf[sid] = d["leafUuid"]
                         continue
                     u = d.get("uuid")
+                    if u and not d.get("isSidechain"):
+                        last_message = u
                     if u and u not in by_uuid:
                         by_uuid[u] = (d, line)
         except OSError:
             continue
+        # A rewound session's pin points nowhere on purpose. Left as-is, the
+        # session resolved to no node and its real landing point lost its ★.
+        if session_leaf.get(sid) == _CLAUDE_UNPINNED_LEAF:
+            if last_message:
+                session_leaf[sid] = last_message
+            else:
+                del session_leaf[sid]
     return by_uuid, session_leaf
 
 
@@ -498,7 +586,7 @@ def write_synthetic_session(project_dir: Path, target_uuid: str,
             if child in visited:
                 continue
             entry = by_uuid.get(child)
-            if not entry or _is_user_prompt(entry[0]):
+            if not entry or _starts_turn(entry[0]):
                 continue
             visited.add(child)
             forward_uuids.append(child)
@@ -588,35 +676,120 @@ def emit_resume(project_dir: Path, node: dict, by_uuid: Dict[str, Tuple[dict, st
 
 # ---------- codex (~/.codex/sessions/) ----------
 #
-# Codex stores each conversation as one jsonl rollout file under
-# `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<session-id>.jsonl`. The file is a
-# strictly linear event log (no parentUuid threading). Branches across sessions
-# are recorded via `session_meta.payload.forked_from_id`. Codex has no native
-# way to land a `--resume` mid-session — we synthesize a truncated rollout
-# file pinned to a new session id, validated empirically.
+# Codex files each conversation as rollouts under
+# `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<thread-id>.jsonl` (`.jsonl.zst` once
+# it has gone cold), a linear event log with no parentUuid threading. How one
+# rollout relates to another has changed underneath us twice:
+#
+# - Older forks COPIED the parent's turns into the new file and recorded only
+#   `session_meta.forked_from_id` — not where the fork happened.
+# - Paginated rollouts (0.147+) REFERENCE the parent instead. The fork's head
+#   carries `history_base = {thread_id: <rollout id>, end_ordinal_exclusive,
+#   end_byte_offset}` and the file holds only what came after the fork, so read
+#   on its own it is a conversation that starts mid-air.
+# - Esc Esc (0.155+, `thread/revert`) keeps the thread id and starts a new
+#   rollout `rollout-<ts>-<thread-id>_<rollout-id>.jsonl` whose history_base
+#   cuts the old file just before the reverted turn. The old file stays intact,
+#   abandoned turns included, and the thread resumes from the newest file. Two
+#   files, one thread id: keyed by thread id, the segment silently replaced the
+#   original and every turn before the revert vanished from the tree.
+#
+# So rollouts are keyed by ROLLOUT id (the part after `_`, else the thread id —
+# which keeps every pre-revert node address unchanged), a rollout's history is
+# its history_base chain plus its own lines, and a turn seen through several
+# rollouts (a copy, or a shared base) is one node: identity is a chain hash over
+# the prompt text so far, the way FleetView's CodexTree does it. Codex has no
+# native way to land a resume mid-session — for those we synthesize a
+# standalone rollout pinned to a new session id.
 
 CODEX_SESSIONS_DIR = Path(
     os.environ.get("CODEX_SESSIONS_DIR")
+    or _under_env("CODEX_HOME", "sessions")
     or os.path.expanduser(_cfg("paths", "codex_sessions_dir",
                                default="~/.codex/sessions"))
 ).expanduser()
 
+# Archiving moves a thread's rollouts here, and a fork's history_base can still
+# point into it — Codex looks a base up in both places (list.rs,
+# find_rollout_path_by_rollout_id).
+CODEX_ARCHIVED_DIR = CODEX_SESSIONS_DIR.parent / "archived_sessions"
+
+_UUID_RE = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+# Codex's own parse (rollout_file_name.rs): 19-char timestamp, then the thread
+# id, then `_<rollout id>` only when the two differ.
+_CODEX_ROLLOUT_NAME = re.compile(
+    rf"^rollout-(\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}-\d{{2}}-\d{{2}})-({_UUID_RE})(?:_({_UUID_RE}))?\.jsonl(?:\.zst)?$")
+
+
+def _codex_name_ids(path: Path) -> Optional[Tuple[str, str]]:
+    """(thread id, rollout id) from a rollout's filename, or None if it is not one."""
+    m = _CODEX_ROLLOUT_NAME.match(path.name)
+    if not m:
+        return None
+    return m.group(2), m.group(3) or m.group(2)
+
+
+_ZST_SKIPPED = False
+
+
+def _codex_open(path: Path) -> Any:
+    """A rollout opened for reading bytes, compressed or not.
+
+    Codex compresses rollouts it has not touched for a while, in place, to
+    `<name>.jsonl.zst`. Offsets recorded elsewhere (`history_base`) count the
+    uncompressed bytes, which is what reading through this gives."""
+    if path.suffix != ".zst":
+        return path.open("rb")
+    if zstd is None:
+        global _ZST_SKIPPED
+        if not _ZST_SKIPPED:
+            _ZST_SKIPPED = True
+            print(yellow("  ! skipping compressed Codex sessions (.jsonl.zst): "
+                         "needs Python 3.14+ or `pip install backports.zstd`"), file=sys.stderr)
+        raise OSError(f"no zstd support to read {path.name}")
+    return io.BufferedReader(zstd.ZstdFile(path, "rb"))
+
+
+def _codex_rollouts_under(root: Path) -> List[Path]:
+    """Every rollout below `root`, one entry each. While Codex swaps a file for
+    its compressed copy both exist for a moment; the plain one wins."""
+    if not root.exists():
+        return []
+    plain = set(root.rglob("*.jsonl"))
+    packed = (p for p in root.rglob("*.jsonl.zst") if p.with_suffix("") not in plain)
+    return sorted([*plain, *packed])
+
 
 def _codex_session_files() -> List[Path]:
-    if not CODEX_SESSIONS_DIR.exists():
-        return []
-    return sorted(CODEX_SESSIONS_DIR.rglob("*.jsonl"))
+    return _codex_rollouts_under(CODEX_SESSIONS_DIR)
+
+
+_CODEX_ROLLOUT_INDEX: Optional[Dict[str, Path]] = None
+
+
+def _codex_rollout_index() -> Dict[str, Path]:
+    """rollout id → file, over sessions/ and archived_sessions/. Names only, no IO."""
+    global _CODEX_ROLLOUT_INDEX
+    if _CODEX_ROLLOUT_INDEX is None:
+        index: Dict[str, Path] = {}
+        for root in (CODEX_SESSIONS_DIR, CODEX_ARCHIVED_DIR):
+            for p in _codex_rollouts_under(root):
+                ids = _codex_name_ids(p)
+                if ids:
+                    index.setdefault(ids[1], p)
+        _CODEX_ROLLOUT_INDEX = index
+    return _CODEX_ROLLOUT_INDEX
 
 
 def _codex_read_session_meta(jsonl_path: Path) -> Optional[dict]:
     """Read the first line of a Codex rollout — `session_meta`. Returns the
-    payload dict (with `id`, `cwd`, `forked_from_id`, `timestamp`, …) or None
+    payload dict (with `id`, `cwd`, `forked_from_id`, `history_base`, …) or None
     if the file is malformed."""
     try:
-        with jsonl_path.open("r", encoding="utf-8", errors="replace") as f:
+        with _codex_open(jsonl_path) as f:
             line = f.readline()
-        d = json.loads(line)
-    except (OSError, json.JSONDecodeError):
+        d = json.loads(line.decode("utf-8", errors="replace"))
+    except (*_READ_ERRORS, json.JSONDecodeError):
         return None
     if d.get("type") != "session_meta":
         return None
@@ -649,74 +822,87 @@ def _codex_extract_text(payload: dict) -> str:
 
 
 def _codex_parse_session_prompts(jsonl_path: Path) -> List[dict]:
-    """Walk a Codex rollout; return one entry per real user prompt with the
-    line offset, text, and timestamp. The line offset is what truncation needs."""
+    """One pass over a rollout: one entry per real user prompt, with the
+    assistant text that answered it folded in.
+
+    `n` is the prompt's index within THIS file — the second half of a node's
+    address, which FleetView's search index numbers identically. `byte` is
+    where the prompt's line starts, which is what a history_base cuts on."""
     prompts: List[dict] = []
+    answers: Dict[int, List[str]] = {}
     try:
-        with jsonl_path.open("r", encoding="utf-8", errors="replace") as f:
-            for i, line in enumerate(f):
+        with _codex_open(jsonl_path) as f:
+            offset = 0
+            for i, raw in enumerate(f):
+                start = offset
+                offset += len(raw)
+                # Only message items carry a role, and a rollout is mostly tool
+                # traffic — rejecting on the bytes skips decoding nearly all of it.
+                if i == 0 or b'"role"' not in raw:
+                    continue
                 try:
-                    d = json.loads(line)
+                    d = json.loads(raw.decode("utf-8", errors="replace"))
                 except json.JSONDecodeError:
                     continue
                 if d.get("type") != "response_item":
                     continue
                 p = d.get("payload") or {}
-                if p.get("type") != "message" or p.get("role") != "user":
+                if p.get("type") != "message":
                     continue
-                text = _codex_extract_text(p)
-                if not _codex_is_real_user_text(text):
-                    continue
-                prompts.append({
-                    "line": i,
-                    "text": text,
-                    "timestamp": d.get("timestamp") or "",
-                })
-    except OSError:
+                role = p.get("role")
+                if role == "user":
+                    text = _codex_extract_text(p)
+                    if not _codex_is_real_user_text(text):
+                        continue
+                    prompts.append({
+                        "n": len(prompts),
+                        "line": i,
+                        "byte": start,
+                        "ordinal": d.get("ordinal"),
+                        "text": text,
+                        "timestamp": d.get("timestamp") or "",
+                    })
+                elif role == "assistant" and prompts:
+                    t = _codex_extract_text(p)
+                    if t:
+                        answers.setdefault(len(prompts) - 1, []).append(t)
+    except _READ_ERRORS:
         return []
+    for idx, parts in answers.items():
+        prompts[idx]["answer"] = "\n".join(parts)
     return prompts
 
 
-def _codex_collect_assistant_text(jsonl_path: Path, user_lines: List[int]) -> Dict[int, str]:
-    """For every user prompt line, gather the assistant text that follows it
-    (until the next user prompt). Used so the browser's "search in replies"
-    mode works for Codex too."""
-    if not user_lines:
-        return {}
-    out: Dict[int, List[str]] = {ln: [] for ln in user_lines}
-    user_lines_sorted = sorted(user_lines)
-    try:
-        with jsonl_path.open("r", encoding="utf-8", errors="replace") as f:
-            current_owner: Optional[int] = None
-            owner_idx = -1
-            for i, line in enumerate(f):
-                if owner_idx + 1 < len(user_lines_sorted) and i == user_lines_sorted[owner_idx + 1]:
-                    owner_idx += 1
-                    current_owner = user_lines_sorted[owner_idx]
-                    continue
-                if current_owner is None:
-                    continue
-                try:
-                    d = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if d.get("type") != "response_item":
-                    continue
-                p = d.get("payload") or {}
-                if p.get("type") != "message" or p.get("role") != "assistant":
-                    continue
-                txt = _codex_extract_text(p)
-                if txt:
-                    out[current_owner].append(txt)
-    except OSError:
-        return {ln: "" for ln in user_lines}
-    return {ln: "\n".join(parts) for ln, parts in out.items()}
+def _codex_session_entry(path: Path, meta: dict) -> dict:
+    ids = _codex_name_ids(path)
+    tid = meta.get("id") or (ids[0] if ids else path.stem)
+    return {
+        "session_id": tid,
+        # A file named for one id is both its thread and its rollout; only a
+        # revert's segment differs.
+        "rollout_id": ids[1] if ids else tid,
+        "session_file": str(path),
+        "cwd": meta.get("cwd") or "",
+        "timestamp": meta.get("timestamp") or "",
+        "forked_from_id": meta.get("forked_from_id"),
+        "history_base": meta.get("history_base") if isinstance(meta.get("history_base"), dict) else None,
+        "thread_source": meta.get("thread_source"),
+        # A thread another thread spawned — a multi-agent worker. Where Codex
+        # says so has moved between versions (FleetView's CodexTree.readMeta).
+        "is_worker": bool(meta.get("parent_thread_id")
+                          or (isinstance(meta.get("source"), dict) and "subagent" in meta["source"])
+                          or meta.get("thread_source") == "subagent"),
+        "originator": meta.get("originator"),
+        "model_provider": meta.get("model_provider"),
+        "cli_version": meta.get("cli_version"),
+        "prompts": _codex_parse_session_prompts(path),
+    }
 
 
 def _codex_load_sessions(cwd_filter: Optional[str], all_projects: bool = False) -> Dict[str, dict]:
-    """Scan all Codex rollouts; return a dict keyed by session_id with metadata,
-    prompts list (with line offsets), and the source file path. When
-    cwd_filter is set, restrict to sessions whose session_meta cwd matches the
+    """Scan all Codex rollouts; return a dict keyed by ROLLOUT id with metadata,
+    prompts (with line and byte offsets), and the source file path. When
+    cwd_filter is set, restrict to rollouts whose session_meta cwd matches the
     filter (descendant match) unless all_projects is True."""
     sessions: Dict[str, dict] = {}
     try:
@@ -740,124 +926,278 @@ def _codex_load_sessions(cwd_filter: Optional[str], all_projects: bool = False) 
                     sp.relative_to(cwd_resolved)
                 except ValueError:
                     continue
-        prompts = _codex_parse_session_prompts(path)
-        sessions[meta["id"]] = {
-            "session_id": meta["id"],
-            "session_file": str(path),
-            "cwd": sess_cwd,
-            "timestamp": meta.get("timestamp") or "",
-            "forked_from_id": meta.get("forked_from_id"),
-            "thread_source": meta.get("thread_source"),
-            "originator": meta.get("originator"),
-            "model_provider": meta.get("model_provider"),
-            "cli_version": meta.get("cli_version"),
-            "prompts": prompts,
-            # Filled lazily by build_nodes when search-in-replies is on.
-            "_answers": None,
-        }
+        entry = _codex_session_entry(path, meta)
+        sessions[entry["rollout_id"]] = entry
     return sessions
 
 
-def _codex_build_nodes(sessions: Dict[str, dict]) -> Tuple[Dict[str, dict], set]:
-    """Map Codex's session/prompt schema onto treeflow's node graph.
+def _codex_rollout(rid: str, sessions: Dict[str, dict], extra: Dict[str, Optional[dict]]
+                   ) -> Optional[dict]:
+    """A rollout by id: one already loaded, else read from disk. A base can sit
+    outside the cwd scope — a fork into a new worktree records the new folder
+    while its history still lives in the old one."""
+    if rid in sessions:
+        return sessions[rid]
+    if rid not in extra:
+        path = _codex_rollout_index().get(rid)
+        meta = _codex_read_session_meta(path) if path else None
+        extra[rid] = _codex_session_entry(path, meta) if path and meta else None
+    return extra[rid]
 
-    Each user prompt becomes a node with uuid `<session_id>:<index>`. Within a
-    session, prompts chain linearly (parent = previous prompt). When a session
-    has `forked_from_id` pointing at another session we have nodes for, the
-    forked session's first prompt's parent is approximated to the parent
-    session's LAST prompt (Codex doesn't record the exact fork message).
 
-    native_reachable = the last prompt of each session — that's where stock
-    `codex resume <sid>` actually lands."""
-    nodes: Dict[str, dict] = {}
-    native_reachable: set = set()
-    for sid, sess in sessions.items():
-        prompts = sess["prompts"]
-        if not prompts:
+def _codex_history(sess: dict, sessions: Dict[str, dict], extra: Dict[str, Optional[dict]],
+                   end: Optional[dict] = None, _seen: Optional[set] = None
+                   ) -> List[Tuple[dict, dict]]:
+    """(owning rollout, prompt) for every turn in this rollout's history, oldest
+    first: its history_base chain, each base cut where the reference says, then
+    its own prompts — themselves cut at `end` when this rollout is a base."""
+    seen = set() if _seen is None else _seen
+    if sess["rollout_id"] in seen:
+        return []                      # a cycle is malformed; Codex refuses one too
+    seen.add(sess["rollout_id"])
+    out: List[Tuple[dict, dict]] = []
+    base = sess.get("history_base")
+    if base and base.get("thread_id"):
+        parent = _codex_rollout(base["thread_id"], sessions, extra)
+        if parent is not None:
+            out = _codex_history(parent, sessions, extra, end=base, _seen=seen)
+    own = sess["prompts"]
+    if end is not None:
+        cut_byte = end.get("end_byte_offset")
+        cut_ord = end.get("end_ordinal_exclusive")
+        if isinstance(cut_byte, int):
+            own = [p for p in own if p["byte"] < cut_byte]
+        elif isinstance(cut_ord, int):
+            own = [p for p in own if p.get("ordinal") is not None and p["ordinal"] < cut_ord]
+    out.extend((sess, p) for p in own)
+    return out
+
+
+def _codex_families(sessions: Dict[str, dict]) -> Dict[str, str]:
+    """rollout id → the conversation it belongs to: the rollouts of one thread,
+    whatever forked from it, and whatever its history_base points at.
+
+    Turn identity is scoped to this. Two unrelated sessions that merely open
+    with the same prompt ("继续") would otherwise hash alike and be drawn as one
+    tree that branched."""
+    parent: Dict[str, str] = {r: r for r in sessions}
+
+    def find(x: str) -> str:
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    by_thread: Dict[str, List[str]] = {}
+    for rid, s in sessions.items():
+        by_thread.setdefault(s["session_id"], []).append(rid)
+    for rids in by_thread.values():
+        for r in rids[1:]:
+            union(rids[0], r)
+    for rid, s in sessions.items():
+        # A worker repeats its parent's prompt and then does work of its own,
+        # so the same prompt text is NOT the same turn there. Merged, fourteen
+        # workers collapsed onto their parent's first prompt and `resume` on it
+        # would have opened one of the workers.
+        if s.get("is_worker"):
             continue
-        # Lazily compute assistant text once per session (for "search in replies").
-        if sess.get("_answers") is None:
-            sess["_answers"] = _codex_collect_assistant_text(
-                Path(sess["session_file"]), [p["line"] for p in prompts]
-            )
-        for idx, prompt in enumerate(prompts):
-            node_id = f"{sid}:{idx}"
-            if idx == 0:
-                parent_id = None
-                fpid = sess.get("forked_from_id")
-                if fpid and fpid in sessions and sessions[fpid]["prompts"]:
-                    parent_id = f"{fpid}:{len(sessions[fpid]['prompts']) - 1}"
-            else:
-                parent_id = f"{sid}:{idx - 1}"
-            nodes[node_id] = {
-                "uuid": node_id,
-                "parent": parent_id,
-                "children": [],
-                "text": prompt["text"],
-                "timestamp": prompt["timestamp"] or "",
-                "session_id": sid,
-                "cwd": sess.get("cwd") or "",
-                "native_session_id": None,
-                "answer_text": sess["_answers"].get(prompt["line"], ""),
-                # Driver-specific extras so `synthesize` can find the source file.
-                "_codex_session_file": sess["session_file"],
-                "_codex_prompt_line": prompt["line"],
-                "_codex_prompt_index": idx,
-                "_codex_total_prompts": len(prompts),
-            }
-            if idx == len(prompts) - 1:
-                native_reachable.add(node_id)
-                nodes[node_id]["native_session_id"] = sid
-    for nid, n in nodes.items():
-        pid = n["parent"]
-        if pid and pid in nodes:
-            nodes[pid]["children"].append(nid)
-    return nodes, native_reachable
+        # Linked through the parent's id even when the parent is out of scope:
+        # two forks of one conversation share its turns either way, and kept
+        # apart they hashed one base turn twice (see `_codex_build_nodes`). A
+        # thread's id is also its first rollout's, so one key serves both.
+        f = s.get("forked_from_id")
+        if f:
+            union(rid, by_thread[f][0] if f in by_thread else f)
+        base = (s.get("history_base") or {}).get("thread_id")
+        if base:
+            union(rid, base)
+    return {r: find(r) for r in sessions}
+
+
+def _codex_build_nodes(sessions: Dict[str, dict]
+                       ) -> Tuple[Dict[str, dict], set, Dict[str, str]]:
+    """Map Codex's rollouts onto treeflow's node graph.
+
+    Returns (nodes, native_reachable, aliases). A node is addressed
+    `<rollout id>:<n>`, n counting user prompts in that file. A turn that several
+    rollouts carry — a copied fork's prefix — is one node, at the address of the
+    earliest rollout holding it; `aliases` maps the copies' addresses onto it so
+    an address taken from any of them (a FleetView search hit) still opens.
+
+    native_reachable = where stock `codex resume <thread>` lands: the last turn
+    in the history of the thread's NEWEST rollout. A rollout a revert left behind
+    is reachable only by synthesis."""
+    extra: Dict[str, Optional[dict]] = {}
+    families = _codex_families(sessions)
+    # Oldest first, so the ORIGINAL of a shared prefix claims each turn and a
+    # copy points at it.
+    order = sorted(sessions.values(), key=lambda s: (s["timestamp"], s["session_file"]))
+
+    nodes: Dict[str, dict] = {}
+    aliases: Dict[str, str] = {}
+    canonical: Dict[bytes, str] = {}           # chain hash → node id
+    last_turn: Dict[str, Optional[str]] = {}   # rollout id → node id its history ends on
+    newest: Dict[str, dict] = {}               # thread id → its current rollout
+    for s in order:
+        newest[s["session_id"]] = s
+        # A worker contributes only its own prompts (see `_codex_families`).
+        hist = ([(s, p) for p in s["prompts"]] if s.get("is_worker")
+                else _codex_history(s, sessions, extra))
+        # A fork that copied nothing it can be matched on (no history_base, no
+        # shared prefix) still came from its parent: hang it where the parent
+        # stood, as treeflow always has. Workers always hang there.
+        fallback = None
+        if s.get("forked_from_id") and (s.get("is_worker") or not s.get("history_base")):
+            up = newest.get(s["forked_from_id"])
+            fallback = last_turn.get(up["rollout_id"]) if up else None
+        chain = hashlib.blake2b(families[s["rollout_id"]].encode(), digest_size=16).digest()
+        prev: Optional[str] = None
+        for idx, (owner, p) in enumerate(hist):
+            chain = hashlib.blake2b(chain + b"\n" + p["text"].encode("utf-8", "replace"),
+                                    digest_size=16).digest()
+            addr = f"{owner['rollout_id']}:{p['n']}"
+            nid = canonical.get(chain)
+            if nid is None and addr in nodes:
+                # The same physical turn reached under another chain — only possible
+                # when families disagree. Rebuilding it would drop its children.
+                nid = canonical[chain] = addr
+            elif nid is None:
+                nid = addr
+                canonical[chain] = nid
+                parent_id = prev if idx else fallback
+                nxt = owner["prompts"][p["n"] + 1]["byte"] if p["n"] + 1 < len(owner["prompts"]) else None
+                nodes[nid] = {
+                    "uuid": nid,
+                    "parent": parent_id,
+                    "children": [],
+                    "text": p["text"],
+                    "timestamp": p["timestamp"] or "",
+                    "session_id": owner["session_id"],
+                    "cwd": owner.get("cwd") or "",
+                    "native_session_id": None,
+                    "answer_text": p.get("answer", ""),
+                    # Driver-specific extras so `synthesize` can find the source.
+                    "_codex_session_file": owner["session_file"],
+                    "_codex_rollout_id": owner["rollout_id"],
+                    "_codex_prompt_line": p["line"],
+                    "_codex_prompt_index": p["n"],
+                    "_codex_total_prompts": len(owner["prompts"]),
+                    # Where the turn after this one starts in its own file: the
+                    # synthesized rollout ends just before it.
+                    "_codex_next_byte": nxt,
+                }
+                if parent_id and parent_id in nodes:
+                    nodes[parent_id]["children"].append(nid)
+            elif addr != nid:
+                aliases.setdefault(addr, nid)
+            prev = nid
+        last_turn[s["rollout_id"]] = prev
+
+    native_reachable: set = set()
+    for tid, s in newest.items():
+        leaf = last_turn.get(s["rollout_id"])
+        if leaf:
+            native_reachable.add(leaf)
+            if nodes[leaf]["native_session_id"] is None:
+                nodes[leaf]["native_session_id"] = tid
+    return nodes, native_reachable, aliases
+
+
+_CODEX_ORDINAL_RE = re.compile(r'^(\{"timestamp":"[^"]*","ordinal":)\d+')
+
+
+def _codex_history_lines(path: Path, end_byte: Optional[int], _seen: Optional[set] = None
+                         ) -> List[str]:
+    """The raw lines of a rollout's history up to `end_byte`, its history_base
+    chain first, with no rollout's head record among them."""
+    seen = set() if _seen is None else _seen
+    if path in seen:
+        raise RuntimeError(f"history_base cycle at {path.name}")
+    seen.add(path)
+    try:
+        with _codex_open(path) as f:
+            data = f.read()
+    except _READ_ERRORS as exc:
+        raise RuntimeError(f"could not read {path.name}: {exc}")
+    lines: List[Tuple[int, bytes]] = []
+    offset = 0
+    for raw in data.splitlines(keepends=True):
+        lines.append((offset, raw))
+        offset += len(raw)
+    if not lines:
+        return []
+    try:
+        meta = json.loads(lines[0][1].decode("utf-8", errors="replace")).get("payload") or {}
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"could not parse session_meta of {path.name}: {exc}")
+    out: List[str] = []
+    base = meta.get("history_base")
+    if isinstance(base, dict) and base.get("thread_id"):
+        base_path = _codex_rollout_index().get(base["thread_id"])
+        if base_path is None:
+            raise RuntimeError(f"history base {base['thread_id']} of {path.name} is not on disk")
+        out = _codex_history_lines(base_path, base.get("end_byte_offset"), seen)
+    for start, raw in lines[1:]:
+        if end_byte is not None and start >= end_byte:
+            break
+        out.append(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+    return out
 
 
 def _codex_write_synthetic(target: dict) -> Tuple[str, int, Path]:
-    """Write a new rollout file truncated so its 'last user message' is the
-    chosen node. Returns (new_sid, chain_length, new_path). The synthetic file
-    is placed in `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<new-sid>.jsonl`
-    so codex's by-id lookup finds it."""
+    """Write a standalone rollout whose history ends on the chosen node's turn.
+    Returns (new_sid, chain_length, new_path). The synthetic file is placed in
+    `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<new-sid>.jsonl` so codex's by-id
+    lookup finds it.
+
+    The node's own file may hold only part of its history — a fork or a revert
+    references what came before — so the history_base chain is materialized
+    into the new file, which then needs no base of its own."""
     src = Path(target["_codex_session_file"])
-    src_lines = src.read_text(encoding="utf-8", errors="replace").splitlines()
-    target_line = target["_codex_prompt_line"]
-    # Find the NEXT real user prompt after target_line — cut just before it so
-    # we keep the target prompt + the assistant's reply to it. If there's no
-    # later user prompt, copy the whole file.
-    cut: Optional[int] = None
-    for i in range(target_line + 1, len(src_lines)):
-        try:
-            d = json.loads(src_lines[i])
-        except json.JSONDecodeError:
-            continue
-        if d.get("type") != "response_item":
-            continue
-        p = d.get("payload") or {}
-        if p.get("type") != "message" or p.get("role") != "user":
-            continue
-        if _codex_is_real_user_text(_codex_extract_text(p)):
-            cut = i
-            break
-    chain = src_lines[:cut] if cut is not None else src_lines[:]
-    if not chain:
-        raise RuntimeError("synthetic rollout would be empty")
-    # Rewrite the session_meta header with a fresh id + timestamp; drop any
-    # forked_from_id so codex treats the new file as an independent session.
     try:
-        meta = json.loads(chain[0])
-    except json.JSONDecodeError as exc:
+        with _codex_open(src) as f:
+            meta = json.loads(f.readline().decode("utf-8", errors="replace"))
+    except (*_READ_ERRORS, json.JSONDecodeError) as exc:
         raise RuntimeError(f"could not parse source session_meta: {exc}")
+    # Keep the target's turn and the reply to it; stop where the next prompt starts.
+    body = _codex_history_lines(src, target.get("_codex_next_byte"))
+    if not body:
+        raise RuntimeError("synthetic rollout would be empty")
     new_sid = str(uuid.uuid4())
     payload = meta.get("payload") or {}
     payload["id"] = new_sid
-    payload.pop("forked_from_id", None)
+    if "session_id" in payload:
+        payload["session_id"] = new_sid
+    # Independent from here on: no parent to follow, no base to resolve. A
+    # worker's head also says whose worker it is, and Codex then refuses it
+    # ("cannot resume an unloaded multi-agent v2 sub-agent through its parent"),
+    # so the synthesized thread is made a plain conversation.
+    for k in ("forked_from_id", "forked_from_ordinal_exclusive", "history_base",
+              "parent_thread_id", "subagent_history_start_ordinal",
+              "agent_nickname", "agent_role", "agent_path"):
+        payload.pop(k, None)
+    if isinstance(payload.get("source"), dict) and "subagent" in payload["source"]:
+        payload["source"] = "cli"
+    if payload.get("thread_source") == "subagent":
+        payload["thread_source"] = "user"
     now = datetime.now(timezone.utc)
     payload["timestamp"] = now.isoformat().replace("+00:00", "Z")
     meta["payload"] = payload
     meta["timestamp"] = payload["timestamp"]
-    chain[0] = json.dumps(meta, ensure_ascii=False)
+    if "ordinal" in meta:
+        meta["ordinal"] = 0
+    chain = [json.dumps(meta, ensure_ascii=False)] + body
+    # Paginated rollouts number every line, continuing across a history_base. The
+    # stitched file drops each segment's head, so renumber it as the one
+    # contiguous file it now is. Legacy lines carry no ordinal and are untouched.
+    for i in range(1, len(chain)):
+        chain[i] = _CODEX_ORDINAL_RE.sub(lambda m, i=i: f"{m.group(1)}{i}", chain[i], count=1)
     out_dir = CODEX_SESSIONS_DIR / now.strftime("%Y") / now.strftime("%m") / now.strftime("%d")
     out_dir.mkdir(parents=True, exist_ok=True)
     new_path = out_dir / f"rollout-{now.strftime('%Y-%m-%dT%H-%M-%S')}-{new_sid}.jsonl"
@@ -985,9 +1325,9 @@ class CodexDriver:
             print(red(f"no Codex sessions found under cwd {cwd!r}"), file=sys.stderr)
             print(dim(f"  scanned {CODEX_SESSIONS_DIR}"), file=sys.stderr)
             sys.exit(2)
-        nodes, native = _codex_build_nodes(sessions)
+        nodes, native, aliases = _codex_build_nodes(sessions)
         if scope_root:
-            matches = [u for u in nodes if u.startswith(scope_root)]
+            matches = _match_ids(scope_root, nodes, {"aliases": aliases})
             if not matches:
                 print(red(f"scope root {scope_root!r} not found"), file=sys.stderr)
                 sys.exit(2)
@@ -997,7 +1337,7 @@ class CodexDriver:
             keep = _subtree(matches[0], nodes)
             nodes = {u: nodes[u] for u in keep}
             native = native & keep
-        return Path(cwd), nodes, native, sessions
+        return Path(cwd), nodes, native, {"sessions": sessions, "aliases": aliases}
 
     def emit_resume(self, project_dir: Path, node: dict, raw: Any, exec_after: bool) -> None:
         _codex_emit_resume(node, exec_after)
@@ -1020,38 +1360,33 @@ class CodexDriver:
 
     def scan_roots(self, cwd: str, all_projects: bool) -> Tuple[List[dict], str]:
         sessions = _codex_load_sessions(cwd, all_projects=all_projects)
-        nodes, native = _codex_build_nodes(sessions)
+        nodes, native, _aliases = _codex_build_nodes(sessions)
         roots: List[dict] = []
-        for sid, sess in sessions.items():
-            prompts = sess["prompts"]
-            if not prompts:
+        # A root is a node with nothing above it — taken from the graph, not
+        # from the files in scope. Forks, a revert's segments and copies show
+        # up inside some root's tree; and a fork whose history lives under
+        # another cwd (a new worktree) still gets a root here: its base's first
+        # turn, which per-file scanning never saw, so the cwd read as empty.
+        for root_id, root in nodes.items():
+            if root.get("parent") in nodes:
                 continue
-            first_id = f"{sid}:0"
-            last_id = f"{sid}:{len(prompts) - 1}"
-            # We treat a session as a "root" for picker purposes if its first
-            # prompt has no parent in the node graph (independent or its fork
-            # parent fell out of scope). Forked sessions whose parent is in
-            # scope show up as children inside the tree view, not in the
-            # picker.
-            if first_id not in nodes:
-                continue
-            parent = nodes[first_id].get("parent")
-            if parent and parent in nodes:
-                continue
-            sub = _subtree(first_id, nodes)
+            sub = _subtree(root_id, nodes)
+            # Latest activity anywhere in the conversation, not just in this
+            # file: after a revert the turns that matter are in the segment.
+            last_id = max(sub, key=lambda u: nodes[u]["timestamp"] or "")
             roots.append({
-                "root_uuid": first_id,
-                "project_dir": sess["session_file"],
-                "cwd": sess["cwd"],
-                "slug": sid,
+                "root_uuid": root_id,
+                "project_dir": root["_codex_session_file"],
+                "cwd": root["cwd"],
+                "slug": root["session_id"],
                 "title": nodes[last_id]["text"],
-                "root_text": nodes[first_id]["text"],
+                "root_text": root["text"],
                 "latest_uuid": last_id,
-                "first_seen": prompts[0]["timestamp"],
-                "last_active": prompts[-1]["timestamp"],
+                "first_seen": root["timestamp"],
+                "last_active": nodes[last_id]["timestamp"],
                 "node_count": len(sub),
                 "native_in_subtree": sum(1 for u in sub if u in native),
-                "native_at_root": first_id in native,
+                "native_at_root": root_id in native,
             })
         roots.sort(key=lambda r: r["last_active"], reverse=True)
         scope = (f"all of {CODEX_SESSIONS_DIR} ({len(sessions)} sessions)"
@@ -1977,7 +2312,7 @@ def cmd_resume(args) -> None:
         by_uuid = raw
         candidates = [u for u in by_uuid if u.startswith(args.uuid)]
     else:
-        candidates = [u for u in nodes if u.startswith(args.uuid)]
+        candidates = _match_ids(args.uuid, nodes, raw)
 
     if not candidates:
         _fail(f"no uuid starts with {args.uuid!r}", args)
@@ -2045,8 +2380,8 @@ def cmd_resume(args) -> None:
 
 
 def cmd_info(args) -> None:
-    pd, nodes, native, _raw = _gather(args, args.path, getattr(args, "scope_root", None))
-    matches = [u for u in nodes if u.startswith(args.uuid)]
+    pd, nodes, native, raw = _gather(args, args.path, getattr(args, "scope_root", None))
+    matches = _match_ids(args.uuid, nodes, raw)
     if not matches:
         _fail(f"no uuid starts with {args.uuid!r}", args)
     if len(matches) > 1:
@@ -2217,6 +2552,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="treeflow — browse and resume any node in your local Claude "
                     "Code / Codex CLI conversation tree, including abandoned branches.",
     )
+    # FleetView runs this to tell a working install from a broken or old one.
+    ap.add_argument("--version", action="version", version=f"treeflow {__version__}")
     ap.add_argument("-p", "--path", default=None,
                     help="project path (default: pick interactively or use cwd)")
     ap.add_argument("-r", "--root", default=None, dest="scope_root",
@@ -2288,6 +2625,21 @@ def build_parser() -> argparse.ArgumentParser:
 # ~/.claude/projects/<slug>/ directory can contain many such roots — they're
 # the independent conversations the user started while cd'd into that path.
 
+def _match_ids(query: str, nodes: Dict[str, dict], raw: Any = None) -> List[str]:
+    """Node ids a user-given id resolves to.
+
+    An exact id wins outright. A Codex address `<id>:2` is also a prefix of
+    `<id>:20`…`<id>:29`, so matching on prefixes alone made every such address
+    ambiguous — and FleetView always passes full addresses. The address of a
+    copied Codex turn resolves to the node that owns it."""
+    if query in nodes:
+        return [query]
+    aliases = raw.get("aliases") if isinstance(raw, dict) else None
+    if isinstance(aliases, dict) and aliases.get(query) in nodes:
+        return [aliases[query]]
+    return [u for u in nodes if u.startswith(query)]
+
+
 def _subtree(root_uuid: str, nodes: Dict[str, dict]) -> set:
     """BFS the user-prompt children of root_uuid; return the inclusive uuid set."""
     out: set = set()
@@ -2343,8 +2695,7 @@ def _scan_roots(base_path: str, all_projects: bool = False) -> Tuple[List[dict],
         dirs = [d for d in base.iterdir() if d.is_dir() and list(d.glob("*.jsonl"))]
         scope = f"all of ~/.claude/projects/ ({len(dirs)} jsonl dirs)"
     else:
-        target_slug = slug_for(base_path)
-        target_dir = base / target_slug
+        target_dir = project_dir_for(base_path)
         if target_dir.is_dir() and list(target_dir.glob("*.jsonl")):
             dirs = [target_dir]
             scope = f"{base_path}"

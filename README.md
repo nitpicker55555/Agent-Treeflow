@@ -4,15 +4,16 @@
 > Deep, traceable collaboration with Claude Code and Codex — branch
 > endlessly to understand a problem, or grow one project.
 
-Stdlib-only Python CLI to browse and resume any node in your local agent
+Python CLI to browse and resume any node in your local agent
 conversation tree — **including abandoned sibling branches** that stock
 `--resume` can't reach natively. Supports two backends:
 
 - **Claude Code** (default): `~/.claude/projects/<slug>/<sid>.jsonl` files.
   Tree across branches in one slug. Resume any historical node.
 - **OpenAI Codex CLI** (`--codex`): `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`
-  rollouts, stitched into a session tree via each session's `forked_from_id`.
-  Resume any message-level prompt, even mid-session, even on abandoned branches.
+  rollouts (and the `.jsonl.zst` Codex compresses old ones into), stitched into a session tree via `forked_from_id` and `history_base`.
+  Resume any message-level prompt, even mid-session, even on abandoned branches —
+  including the turns an Esc Esc rewind left behind.
 
 The trick: when you pick a node, `treeflow` writes a fresh rollout file
 whose content is just the parent chain from your target up to the root,
@@ -39,8 +40,9 @@ pipx install .
 After installation the `treeflow` command is on PATH. `python -m treeflow`
 is equivalent.
 
-Pure Python 3.11+ stdlib — no third-party dependencies. (3.11 is the floor
-because `tomllib` is used for config parsing.)
+Python 3.11+. On 3.14 it is pure stdlib; older versions pull in
+[`backports.zstd`](https://pypi.org/project/backports.zstd/), the backport of
+3.14's `compression.zstd`, to read the sessions Codex has compressed.
 
 ### User-level config
 
@@ -194,8 +196,11 @@ to cap the result count.
 - `L` (`·`) — leaf node (no children, i.e. a branch tail)
 - `★` (purple) — **natively reachable** by stock `--resume <session-id>`:
   - Claude: the latest `last-prompt` event in some session's jsonl
-    resolves to this node (and every ancestor on its parentUuid chain)
-  - Codex: this prompt is the **last** prompt of some session's rollout
+    resolves to this node (and every ancestor on its parentUuid chain);
+    after a rewind that pin is the all-zero uuid and, as in Claude Code,
+    the file's last message stands in for it
+  - Codex: `codex resume <thread>` lands here — the last prompt in the
+    history of the thread's newest rollout
 - All other rows are unreachable via stock `--resume`; `treeflow` unlocks
   them by writing a synthetic session file.
 
@@ -221,23 +226,39 @@ be your target. The file name must match the session id exactly
 
 ## How it works (Codex)
 
-Codex has no native concept of sibling branches — every session is a
-linear rollout, and forks are recorded only via each new session's
-`forked_from_id`. `treeflow` stitches them into a tree: each user prompt
-is a node, prompts within one session chain linearly, and a session's
-first prompt is grafted onto the last prompt of its parent session.
+Codex has no native concept of sibling branches — every rollout is a
+linear event log. How rollouts relate has changed across versions, and
+`treeflow` reads all three forms:
 
-- Node IDs are `<codex-session-id>:<prompt-index>` (0-based). A prefix
-  that uniquely identifies a session also uniquely identifies its nodes
-  — but if multiple prompts in the same session match a prefix, you'll
-  need to add `:N` to disambiguate.
-- Native shortcut for Codex: when you pick the **last** prompt of a
-  session, `treeflow` emits `codex resume <original-sid>` instead of
-  synthesizing a new file — that's where stock `codex resume` already
-  lands.
-- Each synthesized rollout is placed under
-  `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<new-sid>.jsonl`. Codex
-  finds it by walking the date dirs for the matching session id.
+- **Copied forks** (older Codex): the new rollout repeats the parent's
+  turns and records only `forked_from_id`.
+- **Referencing forks** (paginated rollouts, 0.147+): the fork's head
+  carries `history_base` — the parent rollout and the byte where its share
+  ends — and the file holds only what came after.
+- **Esc Esc rewinds** (0.155+): the thread keeps its id and continues in a
+  new file `rollout-<ts>-<thread>_<rollout>.jsonl` whose `history_base`
+  cuts the old file before the rewound turn. The old file keeps the
+  abandoned turns; `codex resume` continues from the newest file.
+
+Each rollout's history is its `history_base` chain plus its own prompts,
+and a turn seen through several rollouts is one node: identity is a chain
+hash over the prompt text so far, scoped to one conversation (threads
+linked by forks). Multi-agent workers are kept out of that merging — they
+repeat their parent's prompt and then do work of their own — and hang off
+their parent's last prompt as before.
+
+- Node IDs are `<rollout-id>:<prompt-index>` (0-based), the rollout id
+  being the thread id for every file except a rewind's segment. A full ID
+  always resolves exactly (`…:2` is not confused with `…:20`); a shorter
+  prefix still works when it is unique. The ID of a copied turn resolves
+  to the node that owns it.
+- Native shortcut for Codex: when you pick the node `codex resume
+  <thread>` lands on, `treeflow` emits that instead of synthesizing a new
+  file.
+- Each synthesized rollout is a standalone file — the `history_base`
+  chain is materialized into it and line ordinals renumbered — placed
+  under `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<new-sid>.jsonl`.
+  Codex finds it by walking the date dirs for the matching session id.
 
 ## Notes
 
@@ -247,8 +268,16 @@ first prompt is grafted onto the last prompt of its parent session.
 - Once you resume into the synthetic session and start chatting, the
   underlying CLI appends to that file like any normal session. It's now
   a real conversation branch.
-- For Claude, the slug for a path uses Claude Code's own rule: replace
-  `/` and `_` with `-`. e.g. `/Users/puzhen/PycharmProjects/read_paper`
-  → `-Users-puzhen-PycharmProjects-read-paper`.
-- Override the project root with `CLAUDE_PROJECTS_DIR=/some/other/dir
-  treeflow` (or `CODEX_SESSIONS_DIR=/path/to/dir treeflow --codex`).
+- For Claude, the slug for a path uses Claude Code's own rule: every
+  character that is not an ASCII letter or digit becomes `-`, and a name
+  over 200 characters is cut there and ends in a hash of the full path.
+  e.g. `/Users/me/my.app_v2` → `-Users-me-my-app-v2`.
+- `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are followed, as the CLIs follow
+  them. To point at a sessions folder directly, use
+  `CLAUDE_PROJECTS_DIR=/some/dir treeflow` or
+  `CODEX_SESSIONS_DIR=/some/dir treeflow --codex`.
+
+## Tests
+
+`python3 -m unittest discover tests` — miniature session files in the shapes
+Claude Code 2.1.340–2.1.358 and Codex 0.173–0.180 write.
